@@ -1,183 +1,132 @@
-// One car's motion: arcade handling with a drift model. The car has a
-// heading and a velocity; steering turns the heading, the tyres pull the
-// velocity toward the heading (grip), and at speed the rear steps out, so
-// the car slides and leaves skid marks. Off the asphalt grip falls and drag
-// rises; the walls push a car back onto the track. Nothing here draws.
+// One car's motion: arcade physics with steering that bites harder with speed,
+// drift when the wheel is hard over, off-track grip loss, boost pads, wall
+// slides and soft car-to-car contact. No allocations in step().
+import { CAR, STEP, TRACK_HALF } from './config.js';
 
-import { BOOSTS, CAR, TRACK } from './config.js';
-import { nearestSample, trackOffset } from './track.js';
-
-/** A fresh car on the grid: `slot` is its grid position, 0 at the front. */
-export function createCar(driver, slot, track) {
-  // Two columns, a car length apart, behind the start line.
-  const backSamples = Math.floor(slot / 2) * 3 + 1;
-  const behind = track.samples[(track.count - backSamples + track.count) % track.count];
-  const side = slot % 2 === 0 ? -30 : 30;
-  const x = behind.x + -behind.ty * side;
-  const y = behind.y + behind.tx * side;
-  const sample = nearestSample(track, x, y, 0);
-  // Face down the road ahead, not along the bend the grid sits on, so the
-  // cars launch straight down the straight instead of into the grass.
-  const ahead = track.samples[(sample + 10) % track.count];
-  const here = track.samples[sample];
-  const angle = Math.atan2(ahead.y - here.y, ahead.x - here.x);
-  const car = {
-    driver,
-    x,
-    y,
-    angle,
-    vx: 0,
-    vy: 0,
+export function createCar(track, sampleIndex, lateralOffset, heading, skill) {
+  const p = track.pointAt(sampleIndex);
+  const t = track.tangentAt(sampleIndex);
+  // Place the car beside the centreline: left is (-ty, tx).
+  const x = p[0] - t[1] * lateralOffset;
+  const y = p[1] + t[0] * lateralOffset;
+  return {
+    x, y,
+    angle: Math.atan2(t[1], t[0]) + (heading || 0),
     speed: 0,
-    steer: 0,
-    throttle: 0,
-    brake: 0,
-    sample,
-    lap: 0,
-    crossings: 0,
+    sample: sampleIndex,
+    lateral: lateralOffset,
+    offTrack: false,
+    boost: 0,
+    drift: 0,
+    skill,
+    // Lap -1 until the car crosses the start line for the first time: the
+    // grid sits behind the line, so that first crossing starts lap 0.
+    lap: -1,
     lapStart: 0,
     lastLap: 0,
     bestLap: 0,
     finished: false,
     finishTime: 0,
-    boost: 0,
-    boostTimer: 0,
-    offTrack: false,
-    drifting: false,
-    spin: 0,
-    progress: 0,
-    lapCrossed: false,
-    // A lane of its own across the track, so the field does not run in one file.
-    lane: ((((slot * 37) % 5) - 2) * 13),
+    progress: 0, // laps * count + sample, for positions
+    skid: 0,
   };
-  car.progress = track.samples[car.sample].dist;
-  return car;
 }
 
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
+// Wrap a sample delta into [-count/2, count/2] so crossing the line reads as +1.
+function wrapDelta(delta, count) {
+  if (delta > count / 2) return delta - count;
+  if (delta < -count / 2) return delta + count;
+  return delta;
 }
 
 /**
- * One fixed step. `input` is { steer: -1..1, throttle: 0..1, brake: 0..1 }.
- * Returns flags: 1 while drifting, 2 while off the track, 4 while boosting.
+ * Advance one car one fixed step.
+ * controls: { throttle: 0..1, brake: 0..1, steer: -1..1 }
+ * boosts: array of {at, span} sample fractions; returns true when a pad fired.
  */
-export function stepCar(car, input, dt, track, time) {
-  let flags = 0;
-  const forwardX = Math.cos(car.angle);
-  const forwardY = Math.sin(car.angle);
-  const rightX = -forwardY;
-  const rightY = forwardX;
+export function stepCar(car, track, controls, boosts, dt) {
+  const count = track.count;
+  const grip = car.offTrack ? CAR.offTrackGrip : CAR.grip;
+  const drag = car.offTrack ? CAR.offTrackDrag : CAR.drag;
 
-  // Longitudinal speed along the heading, and lateral slide across it.
-  let forwardSpeed = car.vx * forwardX + car.vy * forwardY;
-  let lateralSpeed = car.vx * rightX + car.vy * rightY;
+  // Steering: full lock at low speed, less as speed rises; drift builds when
+  // steering hard at speed, and drift bleeds speed but lets the nose rotate.
+  const speedFactor = Math.min(1, Math.abs(car.speed) / 180);
+  const steerRate = grip * (1 - 0.55 * speedFactor);
+  car.angle += controls.steer * steerRate * dt * (car.speed >= 0 ? 1 : -1);
+  const hardTurn = Math.abs(controls.steer) > 0.85 && Math.abs(car.speed) > 200;
+  car.drift = hardTurn ? Math.min(1, car.drift + dt * 2.2) : Math.max(0, car.drift - dt * 3);
+  car.skid = hardTurn ? 1 : 0;
 
-  const offset = trackOffset(track, car.sample, car.x, car.y);
-  car.offTrack = offset.zone !== 'road';
-  if (car.offTrack) flags |= 2;
-
-  // Steering bites harder at speed, and less when crawling or reversing —
-  // but a crawling car can still turn, or it could never get going again.
-  const steerAuthority = clamp(0.35 + Math.abs(forwardSpeed) / 160, 0, 1) * (forwardSpeed < -1 ? -1 : 1);
-  car.angle += input.steer * CAR.steer * steerAuthority * dt;
-  car.steer = input.steer;
-  while (car.angle > Math.PI) car.angle -= Math.PI * 2;
-  while (car.angle < -Math.PI) car.angle += Math.PI * 2;
-
-  // Throttle, brakes, drag and the boost pads.
-  const top = CAR.topSpeed + (car.boostTimer > 0 ? 130 : 0);
-  if (input.throttle > 0) forwardSpeed += CAR.accel * input.throttle * dt * (1 - clamp(forwardSpeed / top, 0, 0.85));
-  if (input.brake > 0) {
-    if (forwardSpeed > 5) forwardSpeed -= CAR.brake * input.brake * dt;
-    else forwardSpeed -= CAR.accel * 0.55 * input.brake * dt;
+  // Longitudinal: throttle, brake, reverse, drag, boost.
+  if (car.boost > 0) car.boost = Math.max(0, car.boost - dt);
+  const boostAccel = car.boost > 0 ? 260 : 0;
+  if (controls.throttle > 0) car.speed += (CAR.accel * car.skill + boostAccel) * controls.throttle * dt;
+  if (controls.brake > 0) {
+    if (car.speed > 5) car.speed -= CAR.brake * controls.brake * dt;
+    else car.speed -= CAR.reverse * controls.brake * dt;
   }
-  forwardSpeed -= forwardSpeed * (car.offTrack ? CAR.offTrackDrag : 0.12) * dt;
-  forwardSpeed -= forwardSpeed * 0.02 * dt;
-  if (forwardSpeed > top) forwardSpeed = Math.max(top, forwardSpeed - 320 * dt);
-  if (forwardSpeed < -CAR.reverseTop) forwardSpeed = -CAR.reverseTop;
-  if (car.boostTimer > 0) {
-    car.boostTimer -= dt;
-    flags |= 4;
-  }
+  car.speed -= car.speed * drag * 0.0016 * Math.abs(car.speed) * dt * 0.06;
+  car.speed -= car.speed * 0.12 * dt;
+  if (car.drift > 0) car.speed -= car.speed * car.drift * 0.25 * dt;
+  const top = CAR.maxSpeed * car.skill + (car.boost > 0 ? 90 : 0);
+  if (car.speed > top) car.speed = top;
+  if (car.speed < -CAR.reverse) car.speed = -CAR.reverse;
 
-  // The tyres: grip pulls the slide back toward the heading. Less grip off
-  // the track, and much less when the car is sliding hard — that is a drift.
-  const grip = car.offTrack ? CAR.offTrackGrip : Math.abs(lateralSpeed) > 130 ? CAR.driftGrip : CAR.grip;
-  lateralSpeed -= lateralSpeed * Math.min(1, grip * dt);
-  car.drifting = Math.abs(lateralSpeed) > 95 && Math.abs(forwardSpeed) > 140;
-  if (car.drifting) flags |= 1;
+  // Move along the heading, with a touch of drift sideways.
+  const driftAngle = car.angle + controls.steer * car.drift * 0.35;
+  car.x += Math.cos(driftAngle) * car.speed * dt;
+  car.y += Math.sin(driftAngle) * car.speed * dt;
 
-  const nx = Math.cos(car.angle);
-  const ny = Math.sin(car.angle);
-  car.vx = nx * forwardSpeed + -ny * lateralSpeed;
-  car.vy = ny * forwardSpeed + nx * lateralSpeed;
-  car.x += car.vx * dt;
-  car.y += car.vy * dt;
-  car.speed = Math.hypot(car.vx, car.vy);
-
-  // Walls: past the runoff the car is pushed back onto the track. The push
-  // takes the speed headed into the wall out of the car and leaves the rest,
-  // so a car slides along the wall instead of stopping against it.
+  // Where are we on the track now?
+  const near = track.nearest(car.x, car.y, car.sample);
   const prevSample = car.sample;
-  car.sample = nearestSample(track, car.x, car.y, car.sample);
-  const after = trackOffset(track, car.sample, car.x, car.y);
-  const limit = TRACK.halfWidth + TRACK.runoff;
-  if (after.lateral > limit) {
-    const push = after.lateral - limit;
-    const sample = track.samples[car.sample];
-    const sign = after.side >= 0 ? 1 : -1;
-    car.x -= -sample.ty * sign * push;
-    car.y -= sample.tx * sign * push;
-    const intoWall = car.vx * -sample.ty * sign + car.vy * sample.tx * sign;
-    if (intoWall > 0) {
-      car.vx -= -sample.ty * sign * intoWall * (1 + CAR.wallBounce);
-      car.vy -= sample.tx * sign * intoWall * (1 + CAR.wallBounce);
-    }
-    car.speed = Math.hypot(car.vx, car.vy);
+  const moved = wrapDelta(near.index - prevSample, count);
+  car.sample = near.index;
+  car.lateral = track.lateral(car.x, car.y, near.index);
+  car.offTrack = near.dist > TRACK_HALF;
+  car.progress += moved;
+
+  // Lap counting: crossing sample 0 forward. Detect the wrap directly: the
+  // sample index jumps from near the end of the ring to near the start.
+  if (prevSample > count * 0.75 && near.index < count * 0.25 && moved > 0) {
+    car.lap += 1;
   }
 
-  // Boost pads: crossing one fires a short burst and a flash.
-  for (let index = 0; index < BOOSTS.length; index += 1) {
-    const pad = BOOSTS[index];
-    const at = pad.at * track.length;
-    const was = car.progress;
-    const now = car.lap * track.length + track.samples[car.sample].dist;
-    if (was < at && now >= at && car.boostTimer <= 0) {
-      car.boostTimer = 1.1;
-      car.boost = time;
-    }
+  // Wall: if too far off the asphalt, slide back toward the centreline instead
+  // of stopping dead. The wall is soft — it scrubs speed and pushes inward.
+  const over = near.dist - TRACK_HALF;
+  if (over > 26) {
+    const p = track.pointAt(near.index);
+    const nx = p[0] - car.x;
+    const ny = p[1] - car.y;
+    const len = Math.hypot(nx, ny) || 1;
+    car.x += (nx / len) * (over - 26) * 0.6;
+    car.y += (ny / len) * (over - 26) * 0.6;
+    car.speed *= 1 - Math.min(0.5, dt * 2.2);
   }
 
-  // Lap line: the sample index wraps from the end of the loop to the start.
-  // Only the wrap itself counts — a car sitting near the line must not
-  // keep crossing it. The first crossing starts lap 1; each later one
-  // completes a lap.
-  car.lapCrossed = false;
-  if (!car.finished && prevSample > (track.count * 3) / 4 && car.sample < track.count / 4) {
-    car.crossings += 1;
-    car.lap = Math.max(0, car.crossings - 1);
-    car.lapCrossed = car.crossings > 1;
-  } else if (!car.finished && prevSample < track.count / 4 && car.sample > (track.count * 3) / 4) {
-    // Crossed backwards over the line: undo the crossing.
-    car.crossings = Math.max(0, car.crossings - 1);
-    car.lap = Math.max(0, car.crossings - 1);
+  // Boost pads: a strip across the road at a sample fraction.
+  let fired = false;
+  for (let i = 0; i < boosts.length; i += 1) {
+    const b = boosts[i];
+    const centre = Math.floor(b.at * count);
+    const d = Math.abs(wrapDelta(near.index - centre, count));
+    if (d <= b.span && Math.abs(car.lateral) < TRACK_HALF && car.speed > 60 && car.boost === 0) {
+      car.boost = 1.1;
+      fired = true;
+    }
   }
-  car.progress = car.lap * track.length + track.samples[car.sample].dist;
-  return flags;
+  return fired;
 }
 
-/**
- * Push two overlapping cars apart and take the closing speed out of them
- * along the line between them, so a touch costs a little momentum but never
- * drags both cars to a stop.
- */
+// Soft push between two cars that overlap: separate them and trade a little speed.
 export function separateCars(a, b) {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const dist = Math.hypot(dx, dy);
-  const min = CAR.length * 0.82;
-  if (dist === 0 || dist >= min) return;
+  const min = 30;
+  if (dist >= min || dist === 0) return;
   const push = (min - dist) / 2;
   const nx = dx / dist;
   const ny = dy / dist;
@@ -185,11 +134,9 @@ export function separateCars(a, b) {
   a.y -= ny * push;
   b.x += nx * push;
   b.y += ny * push;
-  const closing = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
-  if (closing >= 0) return;
-  const impulse = -closing * 0.65;
-  a.vx -= nx * impulse;
-  a.vy -= ny * impulse;
-  b.vx += nx * impulse;
-  b.vy += ny * impulse;
+  const swap = a.speed;
+  a.speed = a.speed * 0.94 + b.speed * 0.06;
+  b.speed = b.speed * 0.94 + swap * 0.06;
 }
+
+export { STEP };

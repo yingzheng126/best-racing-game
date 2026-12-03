@@ -1,130 +1,187 @@
-// The race itself: the countdown, the clock, lap times, positions and the
-// finishing order. It owns no drawing and no input — the loop feeds it the
-// cars' steps and asks it what to show.
-
-import { CAR_COUNT, LAPS, STEP } from './config.js';
+// The race itself: grid, countdown, clock, lap times, live positions, the
+// finish and the results table. The physics and the AI live elsewhere; this
+// file only decides what phase the race is in and who is where.
+import { BOOSTS, CAR_COUNT, DRIVERS, GRID, LAPS, STEP, TRACK_HALF } from './config.js';
 import { createCar, separateCars, stepCar } from './physics.js';
 import { driveAI } from './drivers.js';
-import { progressOf } from './track.js';
 
+export const PHASE_TITLE = 'title';
 export const PHASE_COUNTDOWN = 'countdown';
 export const PHASE_RACE = 'race';
-export const PHASE_DONE = 'done';
+export const PHASE_RESULTS = 'results';
 
-/** A fresh race: every car on the grid, the lights about to go out. */
-export function createRace(drivers, track, seed) {
-  const cars = drivers.map((driver, index) => createCar(driver, index, track));
-  return {
-    cars,
-    track,
-    phase: PHASE_COUNTDOWN,
-    countdown: 3.2,
+const COUNTDOWN_SECONDS = 3;
+const STRAGGLER_WAIT = 25;
+
+export function createRace(track, random) {
+  const cars = [];
+  for (let i = 0; i < CAR_COUNT; i += 1) {
+    const d = DRIVERS[i];
+    const slot = GRID[i];
+    // Grid rows sit behind the start line (sample 0): row 0 is closest to it.
+    const sample = track.count - 14 - slot.row * 7;
+    const lateral = slot.col === 0 ? -TRACK_HALF * 0.45 : TRACK_HALF * 0.45;
+    const car = createCar(track, sample, lateral, 0, d.skill);
+    car.driver = d;
+    car.index = i;
+    car.progress = -(track.count - sample);
+    cars.push(car);
+  }
+
+  const state = {
+    phase: PHASE_TITLE,
     time: 0,
+    countdown: COUNTDOWN_SECONDS,
+    countdownShown: 3,
     message: '',
-    messageTimer: 0,
-    standings: [],
-    player: cars[0],
-    finishedCount: 0,
-    seed,
+    messageTime: 0,
+    results: null,
+    waitLeft: 0,
+    bestLap: 0,
+    flash: '',
+    flashTime: 0,
   };
-}
 
-/** Current position of `car`, 1-based, by laps done then distance along the loop. */
-export function positionOf(race, car) {
-  let place = 1;
-  for (const other of race.cars) {
-    if (other === car) continue;
-    if (other.progress > car.progress) place += 1;
+  function positions() {
+    // Order by laps, then progress along the track. Finished cars keep their
+    // finish order: they sort by finish time first.
+    const sorted = [...cars].sort((a, b) => {
+      if (a.finished && b.finished) return a.finishTime - b.finishTime;
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      if (a.lap !== b.lap) return b.lap - a.lap;
+      return b.progress - a.progress;
+    });
+    sorted.forEach((car, i) => { car.position = i + 1; });
+    return sorted;
   }
-  return place;
-}
 
-/** The cars in race order, best first. */
-export function raceOrder(race) {
-  return [...race.cars].sort((a, b) => {
-    if (a.finished && b.finished) return a.finishTime - b.finishTime;
-    if (a.finished) return -1;
-    if (b.finished) return 1;
-    return b.progress - a.progress;
-  });
-}
-
-function flash(race, text, seconds) {
-  race.message = text;
-  race.messageTimer = seconds;
-}
-
-/** One fixed step. `playerInput` steers the player's car; the rivals drive themselves. */
-export function stepRace(race, playerInput, dt) {
-  if (race.messageTimer > 0) race.messageTimer -= dt;
-  if (race.phase === PHASE_COUNTDOWN) {
-    race.countdown -= dt;
-    if (race.countdown <= 0) {
-      race.phase = PHASE_RACE;
-      race.time = 0;
-      for (const car of race.cars) car.lapStart = 0;
-      flash(race, 'GO!', 1.0);
+  function reset() {
+    for (let i = 0; i < cars.length; i += 1) {
+      const d = DRIVERS[i];
+      const slot = GRID[i];
+      const sample = track.count - 14 - slot.row * 7;
+      const lateral = slot.col === 0 ? -TRACK_HALF * 0.45 : TRACK_HALF * 0.45;
+      const fresh = createCar(track, sample, lateral, 0, d.skill);
+      fresh.driver = d;
+      fresh.index = i;
+      fresh.progress = -(track.count - sample);
+      cars[i] = fresh;
     }
-    return;
+    state.phase = PHASE_TITLE;
+    state.time = 0;
+    state.countdown = COUNTDOWN_SECONDS;
+    state.countdownShown = 3;
+    state.message = '';
+    state.messageTime = 0;
+    state.results = null;
+    state.waitLeft = 0;
+    state.bestLap = 0;
+    state.flash = '';
+    state.flashTime = 0;
   }
-  if (race.phase !== PHASE_RACE) return;
-  race.time += dt;
 
-  for (const car of race.cars) {
-    const input = car === race.player ? playerInput : driveAI(car, race.track, race.player, dt);
-    const held = car.finished;
-    if (held) {
-      // A finished car cruises on, AI-driven, out of the way of the fight.
-      stepCar(car, driveAI(car, race.track, race.player, dt), dt, race.track, race.time);
-      continue;
+  function startCountdown() {
+    reset();
+    state.phase = PHASE_COUNTDOWN;
+    state.countdown = COUNTDOWN_SECONDS;
+    state.countdownShown = 3;
+    state.flash = '3';
+    state.flashTime = 0;
+  }
+
+  function flash(text) {
+    state.flash = text;
+    state.flashTime = 1.6;
+  }
+
+  function finishRace() {
+    const sorted = positions();
+    state.results = sorted.map((car) => ({
+      name: car.driver.name,
+      colour: car.driver.colour,
+      number: car.driver.number,
+      time: car.finished ? car.finishTime : 0,
+      finished: car.finished,
+      lap: car.lap,
+      bestLap: car.bestLap,
+    }));
+    state.phase = PHASE_RESULTS;
+  }
+
+  function step(dt, playerControls) {
+    if (state.flashTime > 0) state.flashTime -= dt;
+    if (state.messageTime > 0) state.messageTime -= dt;
+
+    if (state.phase === PHASE_COUNTDOWN) {
+      state.countdown -= dt;
+      const shown = Math.ceil(state.countdown);
+      if (shown !== state.countdownShown && shown > 0) {
+        state.countdownShown = shown;
+        state.flash = String(shown);
+        state.flashTime = 0.9;
+      }
+      if (state.countdown <= 0) {
+        state.phase = PHASE_RACE;
+        state.time = 0;
+        flash('GO!');
+        for (const car of cars) car.lapStart = 0;
+      }
+      return;
     }
-    stepCar(car, input, dt, race.track, race.time);
-    if (car.lapCrossed) {
-      const lapTime = race.time - car.lapStart;
-      car.lapStart = race.time;
-      car.lastLap = lapTime;
-      if (car.bestLap === 0 || lapTime < car.bestLap) car.bestLap = lapTime;
-      if (car === race.player) {
-        if (car.lap === LAPS) flash(race, 'FINISH!', 2.5);
-        else if (car.lap === LAPS - 1) flash(race, 'FINAL LAP', 2.0);
-        else flash(race, `LAP ${car.lap + 1}`, 1.6);
+    if (state.phase !== PHASE_RACE) return;
+
+    state.time += dt;
+    const player = cars[0];
+
+    for (let i = 0; i < cars.length; i += 1) {
+      const car = cars[i];
+      // Finished cars keep rolling on autopilot so they don't freeze in a
+      // pile on the line; only their finish time is already recorded.
+      const controls = car.finished
+        ? driveAI(car, track, cars, state.time)
+        : i === 0 ? playerControls : driveAI(car, track, cars, state.time);
+      const lapBefore = car.lap;
+      stepCar(car, track, controls, BOOSTS, dt);
+      if (car.finished) continue;
+      if (car.lap > lapBefore && lapBefore >= 0) {
+        const lapTime = state.time - car.lapStart;
+        car.lapStart = state.time;
+        car.lastLap = lapTime;
+        if (car.bestLap === 0 || lapTime < car.bestLap) car.bestLap = lapTime;
+        if (i === 0) {
+          if (car.lap === LAPS - 1) flash('FINAL LAP');
+          else flash(`LAP ${car.lap + 1}`);
+        }
       }
       if (car.lap >= LAPS && !car.finished) {
         car.finished = true;
-        car.finishTime = race.time;
-        race.finishedCount += 1;
+        car.finishTime = state.time;
+        if (i === 0) flash(car.position === 1 ? 'YOU WIN!' : `P${car.position} — FINISH!`);
       }
     }
-    if (car.crossings === 1 && car.lapStart === 0) car.lapStart = race.time;
-  }
+    // Car-to-car contact, every pair.
+    for (let i = 0; i < cars.length; i += 1) {
+      for (let j = i + 1; j < cars.length; j += 1) separateCars(cars[i], cars[j]);
+    }
+    positions();
+    if (player.bestLap > 0) state.bestLap = player.bestLap;
 
-  // Car-to-car contact, each pair once.
-  for (let a = 0; a < CAR_COUNT; a += 1) {
-    for (let b = a + 1; b < CAR_COUNT; b += 1) {
-      separateCars(race.cars[a], race.cars[b]);
+    // The race ends when the player finishes and the stragglers have had their
+    // wait, or when everyone is home.
+    const finishedCount = cars.filter((c) => c.finished).length;
+    if (finishedCount === cars.length) {
+      finishRace();
+      return;
+    }
+    if (player.finished) {
+      if (state.waitLeft === 0) state.waitLeft = STRAGGLER_WAIT;
+      state.waitLeft -= dt;
+      if (state.waitLeft <= 0) finishRace();
     }
   }
 
-  if (race.player.finished && race.finishedCount >= CAR_COUNT) {
-    race.phase = PHASE_DONE;
-    race.standings = raceOrder(race);
-  } else if (race.player.finished && race.time - race.player.finishTime > 25) {
-    // The player is home; the stragglers get 25 seconds, then the flag falls.
-    race.phase = PHASE_DONE;
-    race.standings = raceOrder(race);
-  }
+  return { state, cars, positions, reset, startCountdown, step, flash };
 }
 
-/** Reset the race to the grid, keeping the same drivers. */
-export function resetRace(race) {
-  const fresh = createRace(race.cars.map((car) => car.driver), race.track, race.seed);
-  race.cars = fresh.cars;
-  race.player = fresh.player;
-  race.phase = fresh.phase;
-  race.countdown = fresh.countdown;
-  race.time = 0;
-  race.message = '';
-  race.messageTimer = 0;
-  race.standings = [];
-  race.finishedCount = 0;
-}
+export { STEP };

@@ -1,99 +1,93 @@
-// Synthesised sound only — no audio files. A sawtooth engine whose pitch
-// follows the player's speed, filtered noise for skids, and short beeps and
-// chimes for the countdown, laps and the finish. Silent until the first
-// gesture, and M toggles it.
-
+// All sound is synthesised with WebAudio: an engine hum that follows the
+// player's speed, a countdown beep, a finish chime and a skid hiss. No audio
+// files, no network. Mute with M; audio starts on the first user gesture.
 export function createAudio() {
-  let context = null;
+  let ctx = null;
   let engineOsc = null;
   let engineGain = null;
   let skidSource = null;
   let skidGain = null;
   let muted = false;
+  let started = false;
 
   function ensure() {
-    if (context) return true;
+    if (started) return;
+    started = true;
     try {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      context = new AudioContext();
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ctx = new AC();
+      // Engine: a sawtooth through a low-pass, pitch follows speed.
+      engineOsc = ctx.createOscillator();
+      engineOsc.type = 'sawtooth';
+      engineOsc.frequency.value = 55;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 420;
+      engineGain = ctx.createGain();
+      engineGain.gain.value = 0;
+      engineOsc.connect(filter).connect(engineGain).connect(ctx.destination);
+      engineOsc.start();
+      // Skid: looped white noise through a band-pass.
+      const len = ctx.sampleRate;
+      const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < len; i += 1) data[i] = Math.random() * 2 - 1;
+      skidSource = ctx.createBufferSource();
+      skidSource.buffer = buffer;
+      skidSource.loop = true;
+      const band = ctx.createBiquadFilter();
+      band.type = 'bandpass';
+      band.frequency.value = 900;
+      skidGain = ctx.createGain();
+      skidGain.gain.value = 0;
+      skidSource.connect(band).connect(skidGain).connect(ctx.destination);
+      skidSource.start();
     } catch {
-      return false;
+      ctx = null;
     }
-    engineOsc = context.createOscillator();
-    engineOsc.type = 'sawtooth';
-    engineOsc.frequency.value = 60;
-    const engineFilter = context.createBiquadFilter();
-    engineFilter.type = 'lowpass';
-    engineFilter.frequency.value = 900;
-    engineGain = context.createGain();
-    engineGain.gain.value = 0;
-    engineOsc.connect(engineFilter).connect(engineGain).connect(context.destination);
-    engineOsc.start();
-
-    const length = context.sampleRate;
-    const buffer = context.createBuffer(1, length, context.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let index = 0; index < length; index += 1) data[index] = Math.random() * 2 - 1;
-    skidSource = context.createBufferSource();
-    skidSource.buffer = buffer;
-    skidSource.loop = true;
-    const skidFilter = context.createBiquadFilter();
-    skidFilter.type = 'bandpass';
-    skidFilter.frequency.value = 1100;
-    skidGain = context.createGain();
-    skidGain.gain.value = 0;
-    skidSource.connect(skidFilter).connect(skidGain).connect(context.destination);
-    skidSource.start();
-    return true;
   }
 
-  function beep(frequency, seconds, when, volume) {
-    if (!context || muted) return;
-    const osc = context.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.value = frequency;
-    const gain = context.createGain();
-    gain.gain.setValueAtTime(0, context.currentTime + when);
-    gain.gain.linearRampToValueAtTime(volume, context.currentTime + when + 0.01);
-    gain.gain.exponentialRampToValueAtTime(0.001, context.currentTime + when + seconds);
-    osc.connect(gain).connect(context.destination);
-    osc.start(context.currentTime + when);
-    osc.stop(context.currentTime + when + seconds + 0.05);
+  function beep(freq, when, dur, vol) {
+    if (!ctx || muted) return;
+    const osc = ctx.createOscillator();
+    osc.type = 'square';
+    osc.frequency.value = freq;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(vol, ctx.currentTime + when);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + when + dur);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(ctx.currentTime + when);
+    osc.stop(ctx.currentTime + when + dur + 0.02);
   }
 
   return {
-    unlock() {
-      if (ensure() && context.state === 'suspended') context.resume().catch(() => {});
-    },
+    ensure,
     toggleMute() {
       muted = !muted;
       if (engineGain) engineGain.gain.value = 0;
       if (skidGain) skidGain.gain.value = 0;
       return muted;
     },
-    get muted() {
-      return muted;
-    },
-    /** Engine and skid follow the player's car each frame. */
-    update(speed, topSpeed, drifting, offTrack, racing) {
-      if (!context || muted) return;
-      const rev = 0.35 + (speed / topSpeed) * 0.9;
-      engineOsc.frequency.setTargetAtTime(55 + rev * 165, context.currentTime, 0.06);
-      engineGain.gain.setTargetAtTime(racing ? 0.045 + rev * 0.03 : 0, context.currentTime, 0.1);
-      skidGain.gain.setTargetAtTime(drifting || offTrack ? 0.05 : 0, context.currentTime, 0.05);
-    },
+    get muted() { return muted; },
     countdown(final) {
-      beep(final ? 880 : 440, final ? 0.5 : 0.18, 0, 0.16);
-    },
-    lap() {
-      beep(660, 0.12, 0, 0.14);
-      beep(880, 0.2, 0.12, 0.14);
+      ensure();
+      beep(final ? 880 : 440, 0, final ? 0.5 : 0.16, 0.12);
     },
     finish() {
-      [523, 659, 784, 1047].forEach((frequency, index) => beep(frequency, 0.35, index * 0.14, 0.16));
+      ensure();
+      beep(523, 0, 0.18, 0.12);
+      beep(659, 0.14, 0.18, 0.12);
+      beep(784, 0.28, 0.4, 0.14);
     },
-    bump() {
-      beep(140, 0.1, 0, 0.12);
+    // Called every frame with the player's speed (0..~500) and drift amount.
+    update(speed, drift, racing) {
+      if (!ctx || muted) return;
+      if (ctx.state === 'suspended') ctx.resume();
+      const t = ctx.currentTime;
+      const target = racing ? 0.045 + (speed / 500) * 0.05 : 0;
+      engineGain.gain.setTargetAtTime(target, t, 0.08);
+      engineOsc.frequency.setTargetAtTime(52 + (speed / 500) * 165, t, 0.08);
+      skidGain.gain.setTargetAtTime(drift > 0.4 && speed > 150 ? 0.06 : 0, t, 0.05);
     },
   };
 }

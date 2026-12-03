@@ -1,93 +1,70 @@
-// Every tuning number, colour and name in one place. The world is a fixed
-// 2600x1700 logical area; the renderer scales it to the window, so no rule
-// below depends on the screen size. Ember Coast Circuit is an original
-// coastal circuit: a long start straight, a fast sweeper, an infield hairpin
-// and a tight final corner back onto the straight.
+// Sunset Ridge Grand Prix — every tuning number, colour and driver in one place.
+// The playfield is a fixed 1280x720 logical area; the renderer scales it to the
+// window, so no rule below depends on the screen size.
+export const FIELD = { width: 1280, height: 720 };
 
-export const FIELD = { width: 2600, height: 1700 };
-
-/** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
+// Fixed simulation step: 60 updates a second whatever the display's rate.
 export const STEP = 1 / 60;
 
-/** Laps in a race, and cars on the grid (player + rivals). */
+// How many laps make a race, and how many cars share the grid.
 export const LAPS = 3;
 export const CAR_COUNT = 6;
 
-/** Control points of the track centreline, in order, closing back to the first. */
+// The ridge circuit, as control points for the centreline spline. The loop runs
+// clockwise: a long start straight along the bottom, a fast right-hander, a
+// climbing esses section, a tight hairpin at the top, then a downhill run home.
 export const TRACK_POINTS = [
-  [500, 1350],
-  [1200, 1380],
-  [1900, 1330],
-  [2300, 1150],
-  [2400, 800],
-  [2250, 500],
-  [1900, 350],
-  [1400, 320],
-  [1000, 380],
-  [800, 650],
-  [950, 950],
-  [700, 1150],
-  [400, 1100],
+  [640, 612], [940, 612], [1110, 540], [1160, 380], [1080, 210],
+  [880, 130], [660, 160], [470, 110], [270, 160], [150, 320],
+  [180, 470], [350, 560], [500, 596],
 ];
+export const TRACK_WIDTH = 96;
+export const TRACK_HALF = TRACK_WIDTH / 2;
 
-/** Half the drivable width of the asphalt, and how far past it a car may run. */
-export const TRACK = { halfWidth: 62, runoff: 46, samplesPerSegment: 24 };
+// A car is 34 long, 18 wide. Top speed is in field units per second.
+export const CAR = { length: 34, width: 18, accel: 430, brake: 720, reverse: 160, maxSpeed: 400, grip: 3.4, drag: 0.55, offTrackGrip: 1.4, offTrackDrag: 1.9 };
 
-/** A car's body, in world units. Length runs along its heading. */
-export const CAR = {
-  length: 44,
-  width: 22,
-  topSpeed: 430,
-  accel: 300,
-  brake: 520,
-  reverseTop: 120,
-  steer: 2.6,
-  grip: 8.5,
-  driftGrip: 3.2,
-  offTrackGrip: 4.5,
-  offTrackDrag: 0.55,
-  wallBounce: 0.35,
-};
-
-/** Boost pads: world positions on the centreline and the speed they add. */
+// Boost pads: [centreline sample fraction, length in samples]. Hitting one at
+// speed adds a burst for a short while.
 export const BOOSTS = [
-  { at: 0.16, width: 90, power: 190 },
-  { at: 0.55, width: 90, power: 190 },
+  { at: 0.06, span: 6 },
+  { at: 0.52, span: 6 },
 ];
 
-/** The six cars: the player first, then the rivals, each with its own colour, number and style. */
 export const DRIVERS = [
-  { name: 'You', car: 'Ember', color: '#ffc93f', dark: '#c78f0a', number: 1, skill: 1.0 },
-  { name: 'Mara Voss', car: 'Comet', color: '#e5484d', dark: '#8f1d20', number: 7, skill: 0.97 },
-  { name: 'Kenji Sato', car: 'Vortex', color: '#3f8cff', dark: '#17457f', number: 12, skill: 0.95 },
-  { name: 'Lena Fischer', car: 'Juniper', color: '#37c978', dark: '#14663a', number: 23, skill: 0.93 },
-  { name: 'Diego Ramos', car: 'Nova', color: '#b26bff', dark: '#5c2a99', number: 44, skill: 0.91 },
-  { name: 'Aisha Bello', car: 'Blitz', color: '#ff7ab8', dark: '#a32e63', number: 88, skill: 0.89 },
+  { name: 'YOU', colour: '#ffd23e', number: 7, skill: 1.0, aggression: 0.5 },
+  { name: 'MARA VOSS', colour: '#e5484d', number: 12, skill: 0.97, aggression: 0.7 },
+  { name: 'KIP TANAKA', colour: '#3e9bff', number: 23, skill: 0.95, aggression: 0.55 },
+  { name: 'LENA ORTIZ', colour: '#2fd47a', number: 31, skill: 0.93, aggression: 0.6 },
+  { name: 'RAVI CHEN', colour: '#ff8a3d', number: 44, skill: 0.9, aggression: 0.45 },
+  { name: 'SOFIA MAREK', colour: '#b06bff', number: 58, skill: 0.88, aggression: 0.65 },
+];
+
+// Grid slots: two columns, rows behind the start line, player at the back.
+export const GRID = [
+  { row: 2, col: 0 }, { row: 2, col: 1 }, { row: 1, col: 0 },
+  { row: 1, col: 1 }, { row: 0, col: 0 }, { row: 0, col: 1 },
 ];
 
 export const PALETTE = {
-  backdrop: '#0d1420',
-  grass: '#2e6b34',
-  grassDark: '#26592c',
+  backdrop: '#171224',
+  grass: '#2c4632',
+  grassDark: '#243a2a',
   sand: '#c9a86a',
-  sea: '#1d5f7a',
-  asphalt: '#3a3f47',
-  asphaltDark: '#33373f',
-  curbRed: '#d84040',
-  curbWhite: '#f2f2e8',
-  line: '#f5f5e6',
-  centreDash: '#e8c33c',
-  tyre: '#15181d',
-  text: '#f4f6f8',
-  muted: '#9aa7b5',
-  panel: '#141b28',
-  panelEdge: '#2a3547',
-  gold: '#f2c94c',
-  boost: '#39d0ff',
-  offTrack: '#ff9d45',
+  asphalt: '#3a3a44',
+  asphaltDark: '#32323c',
+  kerbRed: '#d8443c',
+  kerbWhite: '#f2ede2',
+  line: '#f2ede2',
+  sea: '#274b63',
+  text: '#f5f0e6',
+  muted: '#a89ec4',
+  accent: '#ff9a3d',
+  panel: '#221d33',
+  panelEdge: '#4a3f6b',
+  boost: '#37e0c8',
+  skid: 'rgba(20,16,28,0.45)',
 };
 
 export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
-
-/** Where the best lap is kept between visits (this browser only). */
-export const BEST_KEY = 'ember-coast.best-lap';
+export const BEST_KEY = 'sunset-ridge.best';

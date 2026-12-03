@@ -1,117 +1,112 @@
-// The track: a smooth closed loop through the control points, sampled into a
-// centreline, with the lookups the cars, the race and the renderer need —
-// nearest sample, tangent, curvature ahead, and whether a point is on the
-// asphalt. Nothing here draws or knows about screens.
+// The ridge circuit as a closed Catmull-Rom spline through TRACK_POINTS, sampled
+// into a dense centreline. Everything else — cars, AI, laps, rendering — works
+// in sample indices, so a lap is just a walk around the sample ring.
+import { TRACK_HALF, TRACK_POINTS } from './config.js';
 
-import { TRACK, TRACK_POINTS } from './config.js';
+// Samples per segment between two control points. 13 points x 24 = 312 samples.
+const PER_SEGMENT = 24;
 
-/** Catmull-Rom through one segment, t from 0 to 1. */
 function catmullRom(p0, p1, p2, p3, t) {
   const t2 = t * t;
   const t3 = t2 * t;
   return [
-    0.5 * (2 * p1[0] + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
-    0.5 * (2 * p1[1] + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3),
+    0.5 * (2 * p1[0] + (p2[0] - p0[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (3 * p1[0] - p0[0] - 3 * p2[0] + p3[0]) * t3),
+    0.5 * (2 * p1[1] + (p2[1] - p0[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (3 * p1[1] - p0[1] - 3 * p2[1] + p3[1]) * t3),
   ];
 }
 
-function distance(a, b) {
-  return Math.hypot(a[0] - b[0], a[1] - b[1]);
-}
-
-/**
- * Build the sampled centreline: points every few world units, each with its
- * tangent, its distance along the loop, and the curvature a short way ahead.
- */
-export function buildTrack() {
-  const points = [];
-  const count = TRACK_POINTS.length;
-  for (let index = 0; index < count; index += 1) {
-    const p0 = TRACK_POINTS[(index - 1 + count) % count];
-    const p1 = TRACK_POINTS[index];
-    const p2 = TRACK_POINTS[(index + 1) % count];
-    const p3 = TRACK_POINTS[(index + 2) % count];
-    for (let step = 0; step < TRACK.samplesPerSegment; step += 1) {
-      points.push(catmullRom(p0, p1, p2, p3, step / TRACK.samplesPerSegment));
-    }
-  }
+function buildSamples() {
+  const pts = TRACK_POINTS;
+  const n = pts.length;
   const samples = [];
-  let total = 0;
-  for (let index = 0; index < points.length; index += 1) {
-    const next = points[(index + 1) % points.length];
-    const length = distance(points[index], next);
-    samples.push({ x: points[index][0], y: points[index][1], dist: total, tx: 0, ty: 0, curve: 0 });
-    total += length;
-  }
-  const n = samples.length;
-  for (let index = 0; index < n; index += 1) {
-    const prev = samples[(index - 1 + n) % n];
-    const next = samples[(index + 1) % n];
-    const dx = next.x - prev.x;
-    const dy = next.y - prev.y;
-    const len = Math.hypot(dx, dy) || 1;
-    samples[index].tx = dx / len;
-    samples[index].ty = dy / len;
-  }
-  // Curvature ahead: how sharply the tangent turns over the next stretch.
-  for (let index = 0; index < n; index += 1) {
-    const ahead = samples[(index + Math.floor(n / 40)) % n];
-    const turn = Math.atan2(
-      samples[index].tx * ahead.ty - samples[index].ty * ahead.tx,
-      samples[index].tx * ahead.tx + samples[index].ty * ahead.ty,
-    );
-    samples[index].curve = turn;
-  }
-  return { samples, length: total, count: n };
-}
-
-/** Index of the sample nearest (x, y), searching outward from `hint`. */
-export function nearestSample(track, x, y, hint) {
-  const n = track.count;
-  let best = hint % n;
-  let bestDist = Infinity;
-  // Walk both ways from the hint until the distance starts growing again;
-  // the centreline never doubles back on itself within a short stretch.
-  for (let dir = -1; dir <= 1; dir += 2) {
-    let index = hint % n;
-    let prev = Infinity;
-    for (let step = 0; step < n; step += 1) {
-      const sample = track.samples[index];
-      const d = (sample.x - x) * (sample.x - x) + (sample.y - y) * (sample.y - y);
-      if (d < bestDist) {
-        bestDist = d;
-        best = index;
-      }
-      if (d > prev && step > 4) break;
-      prev = d;
-      index = (index + dir + n) % n;
+  for (let i = 0; i < n; i += 1) {
+    const p0 = pts[(i - 1 + n) % n];
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % n];
+    const p3 = pts[(i + 2) % n];
+    for (let s = 0; s < PER_SEGMENT; s += 1) {
+      samples.push(catmullRom(p0, p1, p2, p3, s / PER_SEGMENT));
     }
   }
-  return best;
+  // Tangent per sample, from neighbours; curvature from the turn of the tangent.
+  const count = samples.length;
+  const tangents = [];
+  const curvature = [];
+  for (let i = 0; i < count; i += 1) {
+    const a = samples[(i - 1 + count) % count];
+    const b = samples[(i + 1) % count];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy) || 1;
+    tangents.push([dx / len, dy / len]);
+  }
+  for (let i = 0; i < count; i += 1) {
+    const t0 = tangents[(i - 1 + count) % count];
+    const t1 = tangents[(i + 1) % count];
+    const cross = t0[0] * t1[1] - t0[1] * t1[0];
+    const dot = Math.max(-1, Math.min(1, t0[0] * t1[0] + t0[1] * t1[1]));
+    curvature.push(Math.abs(Math.atan2(cross, dot)));
+  }
+  // Total centreline length, by walking the samples.
+  let length = 0;
+  for (let i = 0; i < count; i += 1) {
+    const a = samples[i];
+    const b = samples[(i + 1) % count];
+    length += Math.hypot(b[0] - a[0], b[1] - a[1]);
+  }
+  return { samples, tangents, curvature, count, length };
 }
 
-/** Distance along the loop of sample `index`, in world units. */
-export function sampleDistance(track, index) {
-  return track.samples[((index % track.count) + track.count) % track.count].dist;
-}
+export function createTrack() {
+  const { samples, tangents, curvature, count, length } = buildSamples();
 
-/** How far along the loop a car at sample `index` has travelled, counting laps. */
-export function progressOf(track, lap, index) {
-  return lap * track.length + sampleDistance(track, index);
-}
+  // The start line sits at sample 0, which is the first control point on the
+  // bottom straight. Cars face along the tangent there.
+  function pointAt(index) {
+    return samples[((index % count) + count) % count];
+  }
+  function tangentAt(index) {
+    return tangents[((index % count) + count) % count];
+  }
+  function curvatureAt(index) {
+    return curvature[((index % count) + count) % count];
+  }
 
-/**
- * Where a point sits against the track: its signed distance from the
- * centreline (negative is left of the driving direction), and whether it is
- * on the asphalt, on the runoff, or off the track entirely.
- */
-export function trackOffset(track, index, x, y) {
-  const sample = track.samples[((index % track.count) + track.count) % track.count];
-  const dx = x - sample.x;
-  const dy = y - sample.y;
-  const along = dx * sample.tx + dy * sample.ty;
-  const side = dx * -sample.ty + dy * sample.tx;
-  const lateral = Math.abs(side);
-  const zone = lateral <= TRACK.halfWidth ? 'road' : lateral <= TRACK.halfWidth + TRACK.runoff ? 'runoff' : 'off';
-  return { side, along, lateral, zone };
+  // Nearest sample to a point, searching outward from a hint index. The hint
+  // keeps this cheap: a car only moves a few samples a frame.
+  function nearest(x, y, hint) {
+    let best = hint;
+    let bestDist = Infinity;
+    const span = 24;
+    for (let d = -span; d <= span; d += 1) {
+      const i = ((hint + d) % count + count) % count;
+      const p = samples[i];
+      const dist = (p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    }
+    // If the hint was stale (a teleport or a fresh spawn), fall back to a full scan.
+    if (bestDist > TRACK_HALF * TRACK_HALF * 4) {
+      for (let i = 0; i < count; i += 1) {
+        const p = samples[i];
+        const dist = (p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = i;
+        }
+      }
+    }
+    return { index: best, dist: Math.sqrt(bestDist) };
+  }
+
+  // Signed distance from the centreline: positive is to the left of travel.
+  function lateral(x, y, index) {
+    const p = samples[index];
+    const t = tangents[index];
+    return (x - p[0]) * -t[1] + (y - p[1]) * t[0];
+  }
+
+  return { samples, tangents, curvature, count, length, pointAt, tangentAt, curvatureAt, nearest, lateral };
 }
