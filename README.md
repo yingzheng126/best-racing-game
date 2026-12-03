@@ -1,5 +1,9 @@
 # Sunset Ridge Grand Prix — make.fun "Make the best racing game"
 
+[![make.fun · best-racing-game-20261202-2000](https://make.fun/badge/best-racing-game-20261202-2000.svg)](https://make.fun/bounty/best-racing-game-20261202-2000)
+[![rank](https://make.fun/badge/best-racing-game-20261202-2000/yingzheng126/best-racing-game/rank.svg)](https://make.fun/bounty/best-racing-game-20261202-2000)
+[![reward](https://make.fun/badge/best-racing-game-20261202-2000/yingzheng126/best-racing-game/reward.svg)](https://make.fun/bounty/best-racing-game-20261202-2000)
+
 - Bounty: https://make.fun/bounty/best-racing-game-20261202-2000
 - Slug: `best-racing-game-20261202-2000`
 - Kit: https://make.fun/c/best-racing-game-20261202-2000/kit
